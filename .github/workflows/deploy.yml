@@ -1,13 +1,12 @@
 # Deploy a producción en push a main
+# Funciona en servidores vírgenes (Ubuntu): instala Docker automáticamente si no está.
+#
 # Secrets requeridos en GitHub: Settings → Secrets and variables → Actions
 #   - SSH_HOST: IP o hostname del servidor
-#   - SSH_USER: usuario SSH (ej: deploy, root)
-#   - SSH_PRIVATE_KEY: clave privada SSH (contenido completo de id_rsa)
+#   - SSH_USER: usuario SSH (debe poder usar sudo; sin contraseña para automatización)
+#   - SSH_PASSWORD: contraseña del usuario SSH
 #   - DEPLOY_PATH: (opcional) ruta en el servidor, por defecto /opt/aivoice
 #   - SSH_PORT: (opcional) puerto SSH si no es 22
-#
-# En el servidor: crear el directorio y tener Docker instalado
-#   sudo mkdir -p /opt/aivoice && sudo chown $USER:$USER /opt/aivoice
 
 name: Deploy to production
 
@@ -25,38 +24,64 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up SSH
+      - name: Install sshpass
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+
+      - name: Set up known_hosts
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
           [ -n "$SSH_PORT" ] && ssh-keyscan -p "$SSH_PORT" -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
           [ -z "$SSH_PORT" ] && ssh-keyscan -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
 
-      - name: Copy files to server
+      - name: Bootstrap server (Docker + directorio)
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
         run: |
           SSH_OPTS="-o StrictHostKeyChecking=no"
           [ -n "$SSH_PORT" ] && SSH_OPTS="$SSH_OPTS -p $SSH_PORT"
-          rsync -avz --delete \
+          sshpass -e ssh $SSH_OPTS ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} "bash -s" << 'BOOTSTRAP'
+          set -e
+          DEPLOY_PATH="${{ secrets.DEPLOY_PATH || '/opt/aivoice' }}"
+          sudo mkdir -p "$DEPLOY_PATH"
+          sudo chown "$USER:$USER" "$DEPLOY_PATH"
+          if ! command -v docker &>/dev/null; then
+            echo "Instalando Docker..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq curl
+            curl -fsSL https://get.docker.com | sudo sh
+            sudo systemctl enable docker
+            sudo systemctl start docker
+          fi
+          BOOTSTRAP
+
+      - name: Copy files to server
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          SSH_OPTS="-o StrictHostKeyChecking=no"
+          [ -n "$SSH_PORT" ] && SSH_OPTS="$SSH_OPTS -p $SSH_PORT"
+          sshpass -e rsync -avz --delete \
             -e "ssh $SSH_OPTS" \
             --exclude 'node_modules' \
             --exclude '.git' \
             ./ ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:$DEPLOY_PATH/
 
       - name: Build and run on server
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
         run: |
           SSH_OPTS="-o StrictHostKeyChecking=no"
           [ -n "$SSH_PORT" ] && SSH_OPTS="$SSH_OPTS -p $SSH_PORT"
-          ssh $SSH_OPTS ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} "bash -s" << ENDSSH
+          sshpass -e ssh $SSH_OPTS ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} "bash -s" << ENDSSH
           set -e
           cd $DEPLOY_PATH
-          docker build -t aivoice:latest .
-          docker stop aivoice 2>/dev/null || true
-          docker rm aivoice 2>/dev/null || true
-          docker run -d \
+          sudo docker build -t aivoice:latest .
+          sudo docker stop aivoice 2>/dev/null || true
+          sudo docker rm aivoice 2>/dev/null || true
+          sudo docker run -d \
             --name aivoice \
             -p 3000:3000 \
             --restart unless-stopped \
             aivoice:latest
-          docker image prune -f
+          sudo docker image prune -f
           ENDSSH
